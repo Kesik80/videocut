@@ -1,0 +1,378 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Склейка видео</title>
+<meta name="theme-color" content="#111418">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icons/icon-192.png">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:1100px;padding:16px;font:16px system-ui,sans-serif;background:#111418;color:#e8eaed}
+h1{display:flex;align-items:center;gap:10px;font-size:22px;margin:0 0 12px}
+button,select,.btn{font:inherit;color:inherit;background:#252b33;border:0;border-radius:10px;padding:10px 14px}
+button:disabled{opacity:.4}
+.main{display:block;width:100%;text-align:center;background:#2f6fed;margin:10px 0}
+#list{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr));gap:10px;margin:10px 0}
+.card{background:#1a1f26;border-radius:14px;padding:10px;min-width:0}
+body.drag{outline:3px dashed #2f6fed;outline-offset:-6px;min-height:100vh}
+.main,#size,#result{max-width:640px;margin-left:auto;margin-right:auto}
+button,.btn{cursor:pointer}
+.card video,#result video{width:100%;max-height:40vh;background:#000;border-radius:8px}
+.name{font-size:13px;opacity:.7;margin-bottom:6px;word-break:break-all}
+.row{display:flex;gap:6px;margin-top:8px;align-items:center;flex-wrap:wrap}
+.row>*{flex:1}
+.row button{padding-left:8px;padding-right:8px}
+input[type=number]{width:100%;font:inherit;color:inherit;background:#111418;border:1px solid #39414c;border-radius:10px;padding:9px}
+label{font-size:13px;flex:0 0 52px}
+progress{width:100%;height:14px}
+#status{min-height:1.4em;margin:8px 0}
+.hint{font-size:13px;opacity:.7}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<h1><img src="/icons/icon-192.png" alt="" width="40" height="40">Склейка видео</h1>
+<button id="install" class="main" hidden>Установить приложение</button>
+<div id="iosHint" class="hint" hidden>Чтобы установить: «Поделиться» → «На экран „Домой“».</div>
+<label class="btn main" for="files">+ Добавить ролики</label>
+<input id="files" type="file" accept="video/*" multiple hidden>
+<div class="hint">Ролики склеиваются по порядку номеров. На компьютере файлы можно перетащить прямо на страницу. Чтобы вырезать середину: поставь плеер на начало лишнего куска и нажми «Разрезать», потом на конец и снова «Разрезать», затем удали средний кусок. Файлы никуда не загружаются.</div>
+<div id="list"></div>
+<div class="row">
+  <select id="size" aria-label="Качество">
+    <option value="0">Размер как у первого ролика</option>
+    <option value="1080">Не больше 1080p</option>
+    <option value="720">Не больше 720p (меньше файл)</option>
+  </select>
+</div>
+<div id="total" class="hint"></div>
+<button id="go" class="main" disabled>Склеить</button>
+<button id="stop" class="main" hidden>Отмена</button>
+<progress id="bar" max="1" value="0" hidden></progress>
+<div id="status"></div>
+<div id="result" hidden>
+  <video id="out" controls playsinline></video>
+  <a id="save" class="btn main">Скачать MP4</a>
+  <button id="share" class="main" hidden>Поделиться</button>
+</div>
+
+<script>
+// установка как приложение (PWA)
+(() => {
+  const btn = document.getElementById('install');
+  const installed = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+  let prompt = null;
+  addEventListener('beforeinstallprompt', e => {
+    e.preventDefault();
+    prompt = e;
+    btn.hidden = false;
+  });
+  btn.addEventListener('click', async () => {
+    if (!prompt) return;
+    btn.hidden = true;
+    prompt.prompt();
+    await prompt.userChoice;
+    prompt = null;
+  });
+  addEventListener('appinstalled', () => { btn.hidden = true; });
+  // Safari на iPhone/iPad не даёт кнопку установки
+  const ios = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  document.getElementById('iosHint').hidden = !ios || installed;
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(e => console.error(e));
+})();
+</script>
+
+<script type="module">
+import * as MB from 'https://cdn.jsdelivr.net/npm/mediabunny@1.66.8/dist/bundles/mediabunny.min.mjs';
+
+const $ = id => document.getElementById(id);
+const RATE = 48000;
+const clips = [];               // порядок = порядок склейки
+let busy = false, cancelled = false, outUrl = null, outFile = null;
+
+const fmt = s => `${Math.floor(s / 60)}:${(s % 60).toFixed(1).padStart(4, '0')}`;
+const round = s => Math.round(s * 100) / 100;
+
+async function probe(file) {
+  const input = new MB.Input({ source: new MB.BlobSource(file), formats: MB.ALL_FORMATS });
+  const video = await input.getPrimaryVideoTrack();
+  if (!video) throw new Error('нет видеодорожки');
+  if (!await video.canDecode()) throw new Error('телефон не может декодировать это видео');
+  let audio = await input.getPrimaryAudioTrack();
+  let noSound = false;
+  if (audio && !await audio.canDecode()) { audio = null; noSound = true; }
+  return {
+    file, video, audio, noSound,
+    duration: await input.computeDuration(),
+    width: await video.getDisplayWidth(),
+    height: await video.getDisplayHeight(),
+    url: URL.createObjectURL(file)
+  };
+}
+
+function makeClip(src, start, end) {
+  const c = { src, start, end };
+  const el = document.createElement('div');
+  el.className = 'card';
+  el.innerHTML = `
+    <div class="name"></div>
+    <video controls playsinline preload="metadata"></video>
+    <div class="row"><label>Начало</label><input type="number" step="0.1" min="0" inputmode="decimal" data-k="start"><button data-a="start">Из плеера</button></div>
+    <div class="row"><label>Конец</label><input type="number" step="0.1" min="0" inputmode="decimal" data-k="end"><button data-a="end">Из плеера</button></div>
+    <div class="row"><button data-a="split">Разрезать</button><button data-a="up">Раньше</button><button data-a="down">Позже</button><button data-a="del">Удалить</button></div>`;
+  c.el = el;
+  c.player = el.querySelector('video');
+  c.player.src = `${src.url}#t=${start || 0.01}`;
+  el.addEventListener('change', e => {
+    const k = e.target.dataset.k;
+    if (k) setEdge(c, k, parseFloat(e.target.value));
+  });
+  el.addEventListener('click', e => {
+    const a = e.target.dataset.a;
+    if (!a || busy) return;
+    const i = clips.indexOf(c), t = round(c.player.currentTime);
+    if (a === 'start' || a === 'end') return setEdge(c, a, t);
+    if (a === 'split') {
+      if (t <= c.start + 0.05 || t >= c.end - 0.05) return say('Поставь плеер внутрь куска (между началом и концом).');
+      clips.splice(i + 1, 0, makeClip(c.src, t, c.end));
+      c.end = t;
+    }
+    if (a === 'up' && i > 0) [clips[i - 1], clips[i]] = [clips[i], clips[i - 1]];
+    if (a === 'down' && i < clips.length - 1) [clips[i + 1], clips[i]] = [clips[i], clips[i + 1]];
+    if (a === 'del') {
+      clips.splice(i, 1);
+      el.remove();
+      if (!clips.some(x => x.src === c.src)) URL.revokeObjectURL(c.src.url);
+    }
+    say('');
+    render();
+  });
+  return c;
+}
+
+function setEdge(c, key, v) {
+  if (Number.isFinite(v)) {
+    v = Math.min(Math.max(v, 0), c.src.duration);
+    if (key === 'start' && v < c.end) c.start = v;
+    else if (key === 'end' && v > c.start) c.end = v;
+    else say('Начало должно быть раньше конца.');
+  }
+  render();
+}
+
+function render() {
+  const list = $('list');
+  clips.forEach((c, i) => {
+    // перемещаем карточку только если она не на своём месте
+    if (list.children[i] !== c.el) list.insertBefore(c.el, list.children[i] || null);
+    c.el.querySelector('.name').textContent = `${i + 1}. ${c.src.file.name} · ${fmt(c.end - c.start)}${c.src.noSound ? ' · звук не читается, будет тишина' : ''}`;
+    c.el.querySelector('[data-k=start]').value = round(c.start);
+    c.el.querySelector('[data-k=end]').value = round(c.end);
+  });
+  const sum = clips.reduce((s, c) => s + c.end - c.start, 0);
+  $('total').textContent = clips.length ? `Итого: ${fmt(sum)}` : '';
+  $('go').disabled = busy || !clips.length;
+}
+
+const say = t => { $('status').textContent = t; };
+
+async function addFiles(files) {
+  const errors = [];
+  for (const f of files) {
+    say(`Читаю ${f.name}…`);
+    try {
+      const src = await probe(f);
+      clips.push(makeClip(src, 0, src.duration));
+      render();
+    } catch (err) {
+      console.error(err);
+      errors.push(`${f.name}: ${err.message}`);
+    }
+  }
+  say(errors.join('; '));
+}
+
+$('files').addEventListener('change', e => {
+  const files = [...e.target.files];
+  e.target.value = '';
+  addFiles(files);
+});
+
+// перетаскивание файлов (ноутбук, планшет)
+const hasFiles = e => e.dataTransfer?.types.includes('Files');
+addEventListener('dragover', e => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  document.body.classList.add('drag');
+});
+addEventListener('dragleave', e => { if (!e.relatedTarget) document.body.classList.remove('drag'); });
+addEventListener('drop', e => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  document.body.classList.remove('drag');
+  if (!busy) addFiles([...e.dataTransfer.files]);
+});
+
+function outputSize() {
+  const { width, height } = clips[0].src;
+  const limit = Number($('size').value);
+  const k = limit ? Math.min(1, limit / Math.min(width, height)) : 1;
+  return [Math.round(width * k / 2) * 2, Math.round(height * k / 2) * 2];
+}
+
+const check = () => { if (cancelled) throw new Error('отменено'); };
+
+async function writeVideo(parts, source, canvas, total) {
+  const ctx = canvas.getContext('2d');
+  let offset = 0;
+  for (const p of parts) {
+    const sink = new MB.CanvasSink(p.src.video, { width: canvas.width, height: canvas.height, fit: 'contain', poolSize: 2 });
+    const len = p.end - p.start;
+    let written = 0;
+    for await (const frame of sink.canvases(p.start, p.end)) {
+      check();
+      const to = Math.min(frame.timestamp + frame.duration - p.start, len);
+      if (to - written <= 0.0005) continue;
+      ctx.fillStyle = '#000';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(frame.canvas, 0, 0);
+      await source.add(offset + written, to - written);
+      written = to;
+      $('bar').value = (offset + written) / total;
+    }
+    // дорожка короче куска: держим последний кадр
+    if (len - written > 0.01) await source.add(offset + written, len - written);
+    offset += len;
+  }
+  source.close();
+}
+
+// Любой звук приводится к 48 кГц стерео; там, где звука нет, пишется тишина.
+async function writeAudio(parts, source) {
+  const CHUNK = RATE / 2;
+  let elapsed = 0, done = 0;
+  for (const p of parts) {
+    const len = p.end - p.start;
+    elapsed += len;
+    const count = Math.round(elapsed * RATE) - done;   // без накопления ошибки округления
+    done += count;
+    let base = 0;
+    let buf = new AudioBuffer({ length: Math.min(CHUNK, count), numberOfChannels: 2, sampleRate: RATE });
+    const flushUpTo = async n => {
+      while (base < count && n >= base + buf.length) {
+        check();
+        await source.add(buf);
+        base += buf.length;
+        if (base < count) buf = new AudioBuffer({ length: Math.min(CHUNK, count - base), numberOfChannels: 2, sampleRate: RATE });
+      }
+    };
+    if (p.src.audio) {
+      const sink = new MB.AudioBufferSink(p.src.audio);
+      for await (const { buffer, timestamp } of sink.buffers(p.start, p.end)) {
+        const rel = timestamp - p.start;
+        const first = Math.max(0, Math.ceil(rel * RATE));
+        const last = Math.min(count, Math.ceil((rel + buffer.duration) * RATE));
+        const data = [0, 1].map(ch => buffer.getChannelData(Math.min(ch, buffer.numberOfChannels - 1)));
+        for (let n = first; n < last; n++) {
+          if (n >= base + buf.length) await flushUpTo(n);
+          const pos = Math.max(0, (n / RATE - rel) * buffer.sampleRate);
+          const i = Math.min(Math.floor(pos), buffer.length - 1);
+          const j = Math.min(i + 1, buffer.length - 1);
+          for (let ch = 0; ch < 2; ch++) buf.getChannelData(ch)[n - base] = data[ch][i] + (data[ch][j] - data[ch][i]) * (pos - i);
+        }
+      }
+    }
+    await flushUpTo(count);
+  }
+  source.close();
+}
+
+async function join() {
+  const parts = clips.map(({ src, start, end }) => ({ src, start, end }));
+  const total = parts.reduce((s, p) => s + p.end - p.start, 0);
+  const [width, height] = outputSize();
+  const videoCodec = await MB.getFirstEncodableVideoCodec(['avc', 'hevc', 'vp9'], { width, height });
+  if (!videoCodec) throw new Error('браузер не умеет кодировать видео такого размера, выбери 720p');
+  const withAudio = parts.some(p => p.src.audio);
+  let audioCodec = null;
+  if (withAudio) {
+    audioCodec = await MB.getFirstEncodableAudioCodec(['aac', 'opus'], { numberOfChannels: 2, sampleRate: RATE });
+    if (!audioCodec) throw new Error('браузер не умеет кодировать звук');
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const output = new MB.Output({ format: new MB.Mp4OutputFormat({ fastStart: 'in-memory' }), target: new MB.BufferTarget() });
+  const video = new MB.CanvasSource(canvas, { codec: videoCodec, bitrate: MB.QUALITY_HIGH });
+  output.addVideoTrack(video);
+  let audio = null;
+  if (withAudio) {
+    audio = new MB.AudioBufferSource({ codec: audioCodec, bitrate: 160000 });
+    output.addAudioTrack(audio);
+  }
+  await output.start();
+  try {
+    const jobs = [writeVideo(parts, video, canvas, total)];
+    if (audio) jobs.push(writeAudio(parts, audio));
+    await Promise.all(jobs.map(j => j.catch(e => { cancelled = true; throw e; })));
+    await output.finalize();
+  } catch (e) {
+    await output.cancel().catch(() => {});
+    throw e;
+  }
+  return output.target.buffer;
+}
+
+function fileName() {
+  const d = new Date(), p = n => String(n).padStart(2, '0');
+  return `sklejka_${p(d.getDate())}.${p(d.getMonth() + 1)}.${p(d.getFullYear() % 100)}_${p(d.getHours())}.${p(d.getMinutes() - d.getMinutes() % 5)}.mp4`;
+}
+
+$('go').addEventListener('click', async () => {
+  busy = true;
+  cancelled = false;
+  render();
+  $('list').inert = true;
+  $('files').disabled = true;
+  $('result').hidden = true;
+  $('stop').hidden = $('bar').hidden = false;
+  $('bar').value = 0;
+  say('Склеиваю… Не сворачивай браузер.');
+  let lock = null;
+  try {
+    lock = await navigator.wakeLock?.request('screen').catch(() => null);
+    const data = await join();
+    const name = fileName();
+    outFile = new File([data], name, { type: 'video/mp4' });
+    if (outUrl) URL.revokeObjectURL(outUrl);
+    outUrl = URL.createObjectURL(outFile);
+    $('out').src = outUrl;
+    $('save').href = outUrl;
+    $('save').download = name;
+    $('share').hidden = !navigator.canShare?.({ files: [outFile] });
+    $('result').hidden = false;
+    say(`Готово: ${(outFile.size / 1048576).toFixed(1)} МБ`);
+  } catch (err) {
+    console.error(err);
+    say(`Не получилось: ${err.message}`);
+  } finally {
+    lock?.release();
+    busy = false;
+    $('list').inert = false;
+    $('files').disabled = false;
+    $('stop').hidden = $('bar').hidden = true;
+    render();
+  }
+});
+
+$('stop').addEventListener('click', () => { cancelled = true; });
+$('share').addEventListener('click', () => navigator.share({ files: [outFile] }).catch(() => {}));
+</script>
+<script src="console.js"></script>
+</body>
+</html>
